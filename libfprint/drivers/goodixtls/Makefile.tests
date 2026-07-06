@@ -4,7 +4,7 @@
 CC ?= gcc
 CFLAGS ?= -Wall -Wextra -O2
 
-TESTS = test_wrapless test_calib test_gtls
+TESTS = test_wrapless test_calib test_gtls test_transport
 
 .PHONY: all check clean
 all: check
@@ -18,10 +18,14 @@ test_calib: test_calib.c goodix_calib.c goodix_calib.h
 test_gtls: test_gtls.c goodix_gtls.c goodix_gtls.h
 	$(CC) $(CFLAGS) test_gtls.c goodix_gtls.c -o $@
 
+test_transport: test_transport.c goodix_wl_transport.c goodix_wl_transport.h goodix_wrapless.c goodix_wrapless.h
+	$(CC) $(CFLAGS) test_transport.c goodix_wl_transport.c goodix_wrapless.c -o $@
+
 check: $(TESTS)
 	@echo "=== wrapless framing ===" && ./test_wrapless
 	@echo "=== calibration ===" && ./test_calib
 	@echo "=== gtls handshake crypto ===" && ./test_gtls
+	@echo "=== usb chunking transport ===" && ./test_transport
 
 clean:
 	rm -f $(TESTS)
