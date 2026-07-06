@@ -1,0 +1,27 @@
+# Standalone unit tests for the 53x5 (5395) port components.
+# These build without libfprint/glib so we can verify logic against golden
+# vectors from the Python reference with no hardware. Run: make -f Makefile.tests
+CC ?= gcc
+CFLAGS ?= -Wall -Wextra -O2
+
+TESTS = test_wrapless test_calib test_gtls
+
+.PHONY: all check clean
+all: check
+
+test_wrapless: test_wrapless.c goodix_wrapless.c goodix_wrapless.h
+	$(CC) $(CFLAGS) test_wrapless.c goodix_wrapless.c -o $@
+
+test_calib: test_calib.c goodix_calib.c goodix_calib.h
+	$(CC) $(CFLAGS) test_calib.c goodix_calib.c -o $@
+
+test_gtls: test_gtls.c goodix_gtls.c goodix_gtls.h
+	$(CC) $(CFLAGS) test_gtls.c goodix_gtls.c -o $@
+
+check: $(TESTS)
+	@echo "=== wrapless framing ===" && ./test_wrapless
+	@echo "=== calibration ===" && ./test_calib
+	@echo "=== gtls handshake crypto ===" && ./test_gtls
+
+clean:
+	rm -f $(TESTS)
