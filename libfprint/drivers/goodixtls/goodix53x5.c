@@ -866,8 +866,12 @@ gx_update_all_base (FpDevice *dev, GError **error)
   memcpy (self->fdt_base_up, fdt_base, GOODIX53X5_FDT_BASE_LEN);
   memcpy (self->fdt_base_manual, fdt_base, GOODIX53X5_FDT_BASE_LEN);
 
-  memcpy (self->calib_image, img_tx_on,
-          GOODIX53X5_SENSOR_PIXELS * sizeof (guint16));
+  /* Capture a no-finger baseline at the SAME settings as the finger capture
+   * (tx on, hv on, dac_h, is_finger). The sensor has strong fixed per-row
+   * pattern noise; subtracting this baseline at capture time cancels it and
+   * exposes the ridges (without it, NBIS matches noise, not the print). */
+  if (!gx_get_image (dev, TRUE, TRUE, TRUE, TRUE, self->calib_image, error))
+    goto out;
   self->calib_image_valid = TRUE;
   ok = TRUE;
 
@@ -1015,13 +1019,47 @@ gx_generate_fdt_up_base (const guint8 fdt_data[GOODIX53X5_FDT_BASE_LEN],
 }
 
 static FpImage *
-gx_build_image (const guint16 *px)
+gx_build_image (FpiDeviceGoodixTls53x5 *self, const guint16 *px)
 {
   FpImage *img = fp_image_new (GOODIX53X5_SENSOR_WIDTH, GOODIX53X5_SENSOR_HEIGHT);
+  const int w = GOODIX53X5_SENSOR_WIDTH;
+  const int h = GOODIX53X5_SENSOR_HEIGHT;
+  int diff[GOODIX53X5_SENSOR_PIXELS];
+  int lo, hi, range;
 
-  /* 12-bit sensor pixels -> 8-bit grayscale. Orientation may need tuning. */
+  /* 1. Background subtraction: finger - baseline cancels the sensor's fixed
+   *    2D pattern noise (falls back to the raw frame if no baseline yet). */
   for (int i = 0; i < GOODIX53X5_SENSOR_PIXELS; i++)
-    img->data[i] = (guint8) (px[i] >> 4);
+    diff[i] = self->calib_image_valid
+                ? (int) px[i] - (int) self->calib_image[i]
+                : (int) px[i];
+
+  /* 2. Per-row mean removal: kills the residual per-row DC offset (the even/odd
+   *    row banding that varies between captures and swamps the ridges). */
+  for (int y = 0; y < h; y++)
+    {
+      long sum = 0;
+      for (int x = 0; x < w; x++)
+        sum += diff[y * w + x];
+      int mean = (int) (sum / w);
+      for (int x = 0; x < w; x++)
+        diff[y * w + x] -= mean;
+    }
+
+  /* 3. Contrast-stretch the residual ridge signal to full 8-bit range. */
+  lo = hi = diff[0];
+  for (int i = 0; i < GOODIX53X5_SENSOR_PIXELS; i++)
+    {
+      if (diff[i] < lo)
+        lo = diff[i];
+      if (diff[i] > hi)
+        hi = diff[i];
+    }
+  range = hi - lo;
+  if (range < 1)
+    range = 1;
+  for (int i = 0; i < GOODIX53X5_SENSOR_PIXELS; i++)
+    img->data[i] = (guint8) ((diff[i] - lo) * 255 / range);
   return img;
 }
 
@@ -1070,7 +1108,7 @@ scan_run_state (FpiSsm *ssm, FpDevice *dev)
             g_free (px);
             goto fail;
           }
-        img = gx_build_image (px);
+        img = gx_build_image (self, px);
         g_free (px);
         fpi_image_device_image_captured (img_dev, img);
       }
