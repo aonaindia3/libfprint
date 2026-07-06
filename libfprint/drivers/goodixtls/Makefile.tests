@@ -4,7 +4,7 @@
 CC ?= gcc
 CFLAGS ?= -Wall -Wextra -O2
 
-TESTS = test_wrapless test_calib test_gtls test_transport test_gtls_data
+TESTS = test_wrapless test_calib test_gtls test_transport test_gtls_data test_capture
 
 .PHONY: all check clean
 all: check
@@ -24,12 +24,16 @@ test_transport: test_transport.c goodix_wl_transport.c goodix_wl_transport.h goo
 test_gtls_data: test_gtls_data.c goodix_gtls_data.c goodix_gtls_data.h goodix_gtls.c goodix_gtls.h
 	$(CC) $(CFLAGS) test_gtls_data.c goodix_gtls_data.c goodix_gtls.c -o $@
 
+test_capture: test_capture.c goodix_capture.c goodix_capture.h
+	$(CC) $(CFLAGS) test_capture.c goodix_capture.c -o $@
+
 check: $(TESTS)
 	@echo "=== wrapless framing ===" && ./test_wrapless
 	@echo "=== calibration ===" && ./test_calib
 	@echo "=== gtls handshake crypto ===" && ./test_gtls
 	@echo "=== usb chunking transport ===" && ./test_transport
 	@echo "=== gtls sensor-data decrypt ===" && ./test_gtls_data
+	@echo "=== image decode + capture helpers ===" && ./test_capture
 
 clean:
 	rm -f $(TESTS)
