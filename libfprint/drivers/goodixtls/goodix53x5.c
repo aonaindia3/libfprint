@@ -51,6 +51,18 @@
 
 #define GX_RX_BUFSIZE (GOODIX_WL_MAX_FRAME + GOODIX_WL_USB_CHUNK_SIZE)
 
+#define GOODIX53X5_FDT_BASE_LEN 24
+
+/* Finger-detection operations (category 0x3 command == op value). */
+#define GX_FDT_DOWN 1
+#define GX_FDT_UP 2
+#define GX_FDT_MANUAL 3
+
+#define HV_VALUE 6
+
+/* Wait this long (ms) for a finger-down/up FDT event. */
+#define GX_FDT_EVENT_TIMEOUT 30000
+
 /* The all-zero PSK (32 bytes) and its white-box, from driver_53x5.py. */
 static const guint8 GX_PSK[32] = { 0 };
 static const guint8 GX_PSK_WHITE_BOX[96] = {
@@ -70,8 +82,10 @@ struct _FpiDeviceGoodixTls53x5
 
   guint8 *rx;                 /* reassembly buffer (GX_RX_BUFSIZE) */
   GoodixCalibParams calib;
-  guint8 fdt_base[GOODIX_WL_USB_CHUNK_SIZE]; /* 24-byte manual FDT base */
-  guint8 calib_image_valid;
+  guint8 fdt_base_down[GOODIX53X5_FDT_BASE_LEN];
+  guint8 fdt_base_up[GOODIX53X5_FDT_BASE_LEN];
+  guint8 fdt_base_manual[GOODIX53X5_FDT_BASE_LEN];
+  gboolean calib_image_valid;
   guint16 calib_image[GOODIX53X5_SENSOR_PIXELS];
 
   GoodixGtlsKeys keys;
@@ -641,6 +655,228 @@ gx_establish_gtls (FpDevice *dev, GError **error)
   return TRUE;
 }
 
+/* ------------------------------------------------------ capture wire ops */
+
+static gboolean
+gx_ec_control (FpDevice *dev, gboolean on, GError **error)
+{
+  guint8 p[3] = { on ? 1 : 0, on ? 1 : 0, 0 };
+  guint8 reply[8];
+  guint16 rlen;
+
+  if (!gx_send_message (dev, 0xA, 0x7, p, sizeof p, TRUE, error))
+    return FALSE;
+  if (!gx_recv_message (dev, GX_TIMEOUT, 0xA, 0x7, reply, sizeof reply, &rlen,
+                        error))
+    return FALSE;
+  if (rlen < 1 || reply[0] != 1)
+    {
+      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                           "EC control failed");
+      return FALSE;
+    }
+  return TRUE;
+}
+
+static gboolean
+gx_set_sleep_mode (FpDevice *dev, GError **error)
+{
+  const guint8 p[2] = { 1, 0 };
+  return gx_send_message (dev, 0x6, 0x0, p, sizeof p, TRUE, error);
+}
+
+/* get_image: request a frame, decrypt it over GTLS, decode to 12-bit pixels.
+ * out_px must hold GOODIX53X5_SENSOR_PIXELS uint16 values. */
+static gboolean
+gx_get_image (FpDevice *dev, gboolean tx_enable, gboolean hv_enable,
+              gboolean use_dac_h, gboolean is_finger, guint16 *out_px,
+              GError **error)
+{
+  FpiDeviceGoodixTls53x5 *self = FPI_DEVICE_GOODIXTLS53X5 (dev);
+  guint8 op_code = tx_enable ? 0x1 : 0x81;
+  guint8 hv_value = hv_enable ? HV_VALUE : 0x10;
+  guint16 dac = use_dac_h ? self->calib.dac_h : self->calib.dac_l;
+  guint8 request[4];
+  guint8 *enc;
+  guint16 enc_len;
+  guint8 *dec;
+  int dec_len;
+  gboolean ok = FALSE;
+
+  if (is_finger)
+    op_code |= 0x40;
+
+  request[0] = op_code;
+  request[1] = hv_value;
+  request[2] = dac & 0xFF;
+  request[3] = dac >> 8;
+
+  enc = g_malloc (GX_RX_BUFSIZE);
+  dec = g_malloc (GX_RX_BUFSIZE);
+
+  if (!gx_send_message (dev, 0x2, 0x0, request, sizeof request, TRUE, error))
+    goto out;
+  if (!gx_recv_message (dev, GX_TIMEOUT, 0x2, 0x0, enc, GX_RX_BUFSIZE, &enc_len,
+                        error))
+    goto out;
+
+  dec_len = goodix_gtls_decrypt_sensor_data (&self->keys, &self->server_counter,
+                                             enc, enc_len, dec, GX_RX_BUFSIZE);
+  if (dec_len < 0)
+    {
+      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                           "sensor-data decrypt/verify failed");
+      goto out;
+    }
+  if ((gsize) goodix_decode_image_npixels (dec_len) < GOODIX53X5_SENSOR_PIXELS)
+    {
+      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                   "decrypted image too small (%d bytes)", dec_len);
+      goto out;
+    }
+  goodix_decode_image (dec, dec_len, out_px);
+  ok = TRUE;
+
+out:
+  g_free (enc);
+  g_free (dec);
+  return ok;
+}
+
+/* execute_fdt_operation(MANUAL): op_base 0xD (tx) / 0xDD (no tx). Returns the
+ * 24-byte FDT data (get_fdt_base_with_tx). */
+static gboolean
+gx_fdt_manual (FpDevice *dev, gboolean tx_enable,
+               guint8 out_fdt[GOODIX53X5_FDT_BASE_LEN], GError **error)
+{
+  FpiDeviceGoodixTls53x5 *self = FPI_DEVICE_GOODIXTLS53X5 (dev);
+  guint8 payload[2 + GOODIX53X5_FDT_BASE_LEN];
+  guint8 reply[64];
+  guint16 rlen;
+
+  payload[0] = tx_enable ? 0xD : (0xD | 0x80);
+  payload[1] = 1;
+  memcpy (payload + 2, self->fdt_base_manual, GOODIX53X5_FDT_BASE_LEN);
+
+  if (!gx_send_message (dev, 0x3, GX_FDT_MANUAL, payload, sizeof payload, TRUE,
+                        error))
+    return FALSE;
+  if (!gx_recv_message (dev, GX_TIMEOUT, 0x3, GX_FDT_MANUAL, reply,
+                        sizeof reply, &rlen, error))
+    return FALSE;
+  if (rlen != 28)
+    {
+      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                   "bad FDT reply length %d", rlen);
+      return FALSE;
+    }
+  memcpy (out_fdt, reply + 4, GOODIX53X5_FDT_BASE_LEN); /* skip irq + touch */
+  return TRUE;
+}
+
+/* Arm a finger-detection operation (DOWN=0xC / UP=0xE). ACK only, no reply. */
+static gboolean
+gx_fdt_arm (FpDevice *dev, int op, const guint8 fdt_base[GOODIX53X5_FDT_BASE_LEN],
+            GError **error)
+{
+  guint8 payload[2 + GOODIX53X5_FDT_BASE_LEN];
+
+  payload[0] = (op == GX_FDT_DOWN) ? 0xC : 0xE;
+  payload[1] = 1;
+  memcpy (payload + 2, fdt_base, GOODIX53X5_FDT_BASE_LEN);
+
+  return gx_send_message (dev, 0x3, op, payload, sizeof payload, TRUE, error);
+}
+
+/* Wait for (blocking) a finger-detection event. Returns 24-byte FDT data and
+ * the touch flag. */
+static gboolean
+gx_fdt_wait (FpDevice *dev, int op, guint8 out_fdt[GOODIX53X5_FDT_BASE_LEN],
+             guint16 *touch_flag, guint timeout, GError **error)
+{
+  guint8 reply[64];
+  guint16 rlen;
+
+  if (!gx_recv_message (dev, timeout, 0x3, op, reply, sizeof reply, &rlen,
+                        error))
+    return FALSE;
+  if (rlen != 28)
+    {
+      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                   "bad FDT event length %d", rlen);
+      return FALSE;
+    }
+  if (touch_flag)
+    *touch_flag = reply[2] | (reply[3] << 8);
+  memcpy (out_fdt, reply + 4, GOODIX53X5_FDT_BASE_LEN);
+  return TRUE;
+}
+
+/* update_all_base: the FDT/base-image calibration dance from driver_53x5.py.
+ * Assumes the calibrated config has already been uploaded (ACT_CALIBRATE). */
+static gboolean
+gx_update_all_base (FpDevice *dev, GError **error)
+{
+  FpiDeviceGoodixTls53x5 *self = FPI_DEVICE_GOODIXTLS53X5 (dev);
+  guint8 fdt_tx_on[GOODIX53X5_FDT_BASE_LEN];
+  guint8 fdt_tx_off[GOODIX53X5_FDT_BASE_LEN];
+  guint8 fdt_tx_on2[GOODIX53X5_FDT_BASE_LEN];
+  guint16 *img_tx_on = g_malloc (GOODIX53X5_SENSOR_PIXELS * sizeof (guint16));
+  guint16 *img_tx_off = g_malloc (GOODIX53X5_SENSOR_PIXELS * sizeof (guint16));
+  guint8 fdt_base[GOODIX53X5_FDT_BASE_LEN];
+  gboolean ok = FALSE;
+
+  if (!gx_fdt_manual (dev, TRUE, fdt_tx_on, error))
+    goto out;
+  if (!gx_get_image (dev, TRUE, TRUE, FALSE, FALSE, img_tx_on, error))
+    goto out;
+  if (!gx_fdt_manual (dev, FALSE, fdt_tx_off, error))
+    goto out;
+
+  if (!goodix_is_fdt_base_valid (fdt_tx_on, fdt_tx_off, GOODIX53X5_FDT_BASE_LEN,
+                                 self->calib.delta_fdt))
+    {
+      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                           "invalid FDT during calibration");
+      goto out;
+    }
+
+  if (!gx_get_image (dev, FALSE, TRUE, FALSE, FALSE, img_tx_off, error))
+    goto out;
+  if (!goodix_validate_base_img (img_tx_on, img_tx_off, self->calib.delta_img))
+    {
+      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                           "invalid base image during calibration");
+      goto out;
+    }
+
+  if (!gx_fdt_manual (dev, TRUE, fdt_tx_on2, error))
+    goto out;
+  if (!goodix_is_fdt_base_valid (fdt_tx_on2, fdt_tx_off, GOODIX53X5_FDT_BASE_LEN,
+                                 self->calib.delta_fdt))
+    {
+      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                           "invalid FDT (2) during calibration");
+      goto out;
+    }
+
+  /* update_fdt_bases(generate_fdt_base(fdt_tx_on)) -> down/up/manual */
+  goodix_generate_fdt_base (fdt_tx_on, GOODIX53X5_FDT_BASE_LEN, fdt_base);
+  memcpy (self->fdt_base_down, fdt_base, GOODIX53X5_FDT_BASE_LEN);
+  memcpy (self->fdt_base_up, fdt_base, GOODIX53X5_FDT_BASE_LEN);
+  memcpy (self->fdt_base_manual, fdt_base, GOODIX53X5_FDT_BASE_LEN);
+
+  memcpy (self->calib_image, img_tx_on,
+          GOODIX53X5_SENSOR_PIXELS * sizeof (guint16));
+  self->calib_image_valid = TRUE;
+  ok = TRUE;
+
+out:
+  g_free (img_tx_on);
+  g_free (img_tx_off);
+  return ok;
+}
+
 /* -------------------------------------------------------------- activate */
 
 enum activate_states {
@@ -651,6 +887,8 @@ enum activate_states {
   ACT_CALIBRATE,   /* read OTP + derive params + upload config */
   ACT_PSK,
   ACT_GTLS,
+  ACT_UPDATE_BASE, /* FDT + base-image calibration */
+  ACT_SLEEP,
   ACT_NUM_STATES,
 };
 
@@ -720,6 +958,16 @@ activate_run_state (FpiSsm *ssm, FpDevice *dev)
       if (!gx_establish_gtls (dev, &error))
         goto fail;
       break;
+
+    case ACT_UPDATE_BASE:
+      if (!gx_update_all_base (dev, &error))
+        goto fail;
+      break;
+
+    case ACT_SLEEP:
+      if (!gx_set_sleep_mode (dev, &error))
+        goto fail;
+      break;
     }
 
   fpi_ssm_next_state (ssm);
@@ -742,6 +990,161 @@ dev_activate (FpImageDevice *img_dev)
 
   fpi_ssm_start (fpi_ssm_new (dev, activate_run_state, ACT_NUM_STATES),
                  activate_complete);
+}
+
+/* ---------------------------------------------------------------- capture */
+
+/* generate_fdt_up_base: derive the finger-up FDT base from a down event. */
+static void
+gx_generate_fdt_up_base (const guint8 fdt_data[GOODIX53X5_FDT_BASE_LEN],
+                         guint16 touch_flag, const GoodixCalibParams *calib,
+                         guint8 out[GOODIX53X5_FDT_BASE_LEN])
+{
+  for (int i = 0; i < GOODIX53X5_FDT_BASE_LEN / 2; i++)
+    {
+      guint16 fdt_val = fdt_data[i * 2] | (fdt_data[i * 2 + 1] << 8);
+      guint16 val = (guint16) ((fdt_val >> 1) + calib->delta_down);
+      guint16 out_val = (guint16) ((val << 8) | val);
+
+      if (i < 0xC && ((touch_flag >> i) & 1) == 0)
+        out_val = (guint16) ((calib->delta_up << 8) | calib->delta_up);
+
+      out[i * 2] = out_val & 0xFF;
+      out[i * 2 + 1] = out_val >> 8;
+    }
+}
+
+static FpImage *
+gx_build_image (const guint16 *px)
+{
+  FpImage *img = fp_image_new (GOODIX53X5_SENSOR_WIDTH, GOODIX53X5_SENSOR_HEIGHT);
+
+  /* 12-bit sensor pixels -> 8-bit grayscale. Orientation may need tuning. */
+  for (int i = 0; i < GOODIX53X5_SENSOR_PIXELS; i++)
+    img->data[i] = (guint8) (px[i] >> 4);
+  return img;
+}
+
+enum scan_states {
+  SCAN_POWER_ON,    /* ec_control on + arm finger-down detection */
+  SCAN_WAIT_DOWN,   /* block until finger-down event             */
+  SCAN_CAPTURE,     /* grab + decode + submit the image          */
+  SCAN_NUM_STATES,
+};
+
+static void
+scan_run_state (FpiSsm *ssm, FpDevice *dev)
+{
+  FpiDeviceGoodixTls53x5 *self = FPI_DEVICE_GOODIXTLS53X5 (dev);
+  FpImageDevice *img_dev = FP_IMAGE_DEVICE (dev);
+  GError *error = NULL;
+
+  switch (fpi_ssm_get_cur_state (ssm))
+    {
+    case SCAN_POWER_ON:
+      if (!gx_ec_control (dev, TRUE, &error))
+        goto fail;
+      if (!gx_fdt_arm (dev, GX_FDT_DOWN, self->fdt_base_down, &error))
+        goto fail;
+      break;
+
+    case SCAN_WAIT_DOWN:
+      {
+        guint8 fdt_data[GOODIX53X5_FDT_BASE_LEN];
+        guint16 touch_flag = 0;
+        if (!gx_fdt_wait (dev, GX_FDT_DOWN, fdt_data, &touch_flag,
+                          GX_FDT_EVENT_TIMEOUT, &error))
+          goto fail;
+        gx_generate_fdt_up_base (fdt_data, touch_flag, &self->calib,
+                                 self->fdt_base_up);
+        fpi_image_device_report_finger_status (img_dev, TRUE);
+      }
+      break;
+
+    case SCAN_CAPTURE:
+      {
+        guint16 *px = g_malloc (GOODIX53X5_SENSOR_PIXELS * sizeof (guint16));
+        FpImage *img;
+        if (!gx_get_image (dev, TRUE, TRUE, TRUE, TRUE, px, &error))
+          {
+            g_free (px);
+            goto fail;
+          }
+        img = gx_build_image (px);
+        g_free (px);
+        fpi_image_device_image_captured (img_dev, img);
+      }
+      break;
+    }
+
+  fpi_ssm_next_state (ssm);
+  return;
+
+fail:
+  fpi_ssm_mark_failed (ssm, error);
+}
+
+static void
+scan_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
+{
+  if (error)
+    fpi_image_device_session_error (FP_IMAGE_DEVICE (dev), error);
+}
+
+/* Finger-off: arm UP detection, block until the finger lifts, report off. */
+enum finger_off_states {
+  OFF_ARM,
+  OFF_WAIT,
+  OFF_NUM_STATES,
+};
+
+static void
+finger_off_run_state (FpiSsm *ssm, FpDevice *dev)
+{
+  FpiDeviceGoodixTls53x5 *self = FPI_DEVICE_GOODIXTLS53X5 (dev);
+  FpImageDevice *img_dev = FP_IMAGE_DEVICE (dev);
+  GError *error = NULL;
+
+  switch (fpi_ssm_get_cur_state (ssm))
+    {
+    case OFF_ARM:
+      if (!gx_fdt_arm (dev, GX_FDT_UP, self->fdt_base_up, &error))
+        goto fail;
+      break;
+
+    case OFF_WAIT:
+      {
+        guint8 fdt_data[GOODIX53X5_FDT_BASE_LEN];
+        guint16 touch_flag = 0;
+        if (!gx_fdt_wait (dev, GX_FDT_UP, fdt_data, &touch_flag,
+                          GX_FDT_EVENT_TIMEOUT, &error))
+          goto fail;
+        /* wait_for_finger_up() refreshes the down base from this event. */
+        goodix_generate_fdt_base (fdt_data, GOODIX53X5_FDT_BASE_LEN,
+                                  self->fdt_base_down);
+        fpi_image_device_report_finger_status (img_dev, FALSE);
+      }
+      break;
+    }
+
+  fpi_ssm_next_state (ssm);
+  return;
+
+fail:
+  fpi_ssm_mark_failed (ssm, error);
+}
+
+static void
+dev_change_state (FpImageDevice *img_dev, FpiImageDeviceState state)
+{
+  FpDevice *dev = FP_DEVICE (img_dev);
+
+  if (state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON)
+    fpi_ssm_start (fpi_ssm_new (dev, scan_run_state, SCAN_NUM_STATES),
+                   scan_complete);
+  else if (state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF)
+    fpi_ssm_start (fpi_ssm_new (dev, finger_off_run_state, OFF_NUM_STATES),
+                   scan_complete);
 }
 
 /* ------------------------------------------------------------ open/close */
@@ -814,6 +1217,7 @@ fpi_device_goodixtls53x5_class_init (FpiDeviceGoodixTls53x5Class *class)
   img_class->img_close = dev_deinit;
   img_class->activate = dev_activate;
   img_class->deactivate = dev_deactivate;
+  img_class->change_state = dev_change_state;
 
   fpi_device_class_auto_initialize_features (dev_class);
 }
