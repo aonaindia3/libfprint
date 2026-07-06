@@ -141,6 +141,8 @@ driver_sources = {
         [ 'drivers/goodixmoc/goodix.c', 'drivers/goodixmoc/goodix_proto.c' ],
     'goodixtls511' :
         [ 'drivers/goodixtls/goodix511.c' ],
+    'goodixtls53x5' :
+        [ 'drivers/goodixtls/goodix53x5.c' ],
     'fpcmoc' :
         [ 'drivers/fpcmoc/fpc.c' ],
 }
@@ -154,6 +156,8 @@ helper_sources = {
         [ 'drivers/aes3k.c' ],
     'goodixtls' :
         [ 'drivers/goodixtls/goodix_proto.c', 'drivers/goodixtls/goodix.c', 'drivers/goodixtls/goodixtls.c', 'drivers/goodixtls/goodix5xx.c' ],
+    'goodixtls53x5_helpers' :
+        [ 'drivers/goodixtls/goodix_wrapless.c', 'drivers/goodixtls/goodix_wl_transport.c', 'drivers/goodixtls/goodix_gtls.c', 'drivers/goodixtls/goodix_gtls_data.c', 'drivers/goodixtls/goodix_calib.c', 'drivers/goodixtls/goodix_capture.c' ],
     'nss' :
         [ ],
     'udev' :
