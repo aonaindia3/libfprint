@@ -123,6 +123,7 @@ gx_recv_frame (FpDevice *dev, guint timeout, const guint8 **frame,
 {
   FpiDeviceGoodixTls53x5 *self = FPI_DEVICE_GOODIXTLS53X5 (dev);
   GoodixWlReasm reasm;
+  int empty_reads = 0;
 
   goodix_wl_reasm_init (&reasm, self->rx, GX_RX_BUFSIZE);
 
@@ -139,6 +140,22 @@ gx_recv_frame (FpDevice *dev, guint timeout, const guint8 **frame,
           fpi_usb_transfer_unref (transfer);
           return FALSE;
         }
+
+      /* The sensor emits empty packets while a reply is pending; skip them and
+       * retry, exactly like the reference's _recv_next_chunk(). */
+      if (transfer->actual_length == 0)
+        {
+          fpi_usb_transfer_unref (transfer);
+          if (++empty_reads > 1024)
+            {
+              g_set_error_literal (error, FP_DEVICE_ERROR,
+                                   FP_DEVICE_ERROR_PROTO,
+                                   "too many empty reads");
+              return FALSE;
+            }
+          continue;
+        }
+      empty_reads = 0;
 
       st = goodix_wl_reasm_feed (&reasm, transfer->buffer,
                                  transfer->actual_length);
@@ -232,6 +249,36 @@ gx_send_message (FpDevice *dev, guint8 category, guint8 command,
       return FALSE;
     }
   return TRUE;
+}
+
+/* Drain any stale chunks left in the sensor's IN buffer (e.g. from a previous
+ * session). Mirrors the reference's _empty_buffer(): read with a short timeout
+ * until it times out or returns empty. Never fails. */
+static void
+gx_drain (FpDevice *dev)
+{
+  for (int i = 0; i < 64; i++)
+    {
+      FpiUsbTransfer *transfer = fpi_usb_transfer_new (dev);
+      GError *err = NULL;
+      gboolean ok;
+      gsize got;
+
+      transfer->short_is_error = FALSE;
+      fpi_usb_transfer_fill_bulk (transfer, GOODIX53X5_EP_IN,
+                                  GOODIX_WL_USB_CHUNK_SIZE);
+      ok = fpi_usb_transfer_submit_sync (transfer, 50, &err);
+      got = transfer->actual_length;
+      fpi_usb_transfer_unref (transfer);
+
+      if (!ok)
+        {
+          g_clear_error (&err); /* timeout => buffer drained */
+          return;
+        }
+      if (got == 0)
+        return;
+    }
 }
 
 /* ------------------------------------------------------- wire operations */
@@ -597,6 +644,7 @@ gx_establish_gtls (FpDevice *dev, GError **error)
 /* -------------------------------------------------------------- activate */
 
 enum activate_states {
+  ACT_DRAIN,
   ACT_PING,
   ACT_FW_VERSION,
   ACT_ENABLE,
@@ -614,6 +662,10 @@ activate_run_state (FpiSsm *ssm, FpDevice *dev)
 
   switch (fpi_ssm_get_cur_state (ssm))
     {
+    case ACT_DRAIN:
+      gx_drain (dev);
+      break;
+
     case ACT_PING:
       if (!gx_ping (dev, &error))
         goto fail;
