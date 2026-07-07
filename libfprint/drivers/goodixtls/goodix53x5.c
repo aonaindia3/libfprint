@@ -1250,6 +1250,9 @@ fpi_device_goodixtls53x5_class_init (FpiDeviceGoodixTls53x5Class *class)
   img_class->img_width = GOODIX53X5_SENSOR_WIDTH;
   img_class->img_height = GOODIX53X5_SENSOR_HEIGHT;
   img_class->bz3_threshold = 24;
+  /* NBIS minutiae matching fails on this small, noisy sensor (score 0). Use the
+   * SIGFM image-feature matcher instead, which is designed for it. */
+  img_class->algorithm = FPI_DEVICE_ALGO_SIGFM;
 
   img_class->img_open = dev_init;
   img_class->img_close = dev_deinit;
