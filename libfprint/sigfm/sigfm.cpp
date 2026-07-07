@@ -119,11 +119,25 @@ SigfmImgInfo* sigfm_extract(const SigfmPix* pix, int width, int height)
     cv::Mat img;
     img.create(height, width, CV_8UC1);
     std::memcpy(img.data, pix, width * height);
-    const auto roi = cv::Mat::ones(cv::Size{img.size[1], img.size[0]}, CV_8UC1);
+
+    /* Small optical/capacitive sensors (e.g. Goodix 53x5) produce low-contrast
+     * frames on which plain SIFT finds almost no keypoints (~4, below the 25
+     * threshold). CLAHE (contrast-limited adaptive histogram equalisation)
+     * restores local ridge contrast and yields a rich, repeatable keypoint set. */
+    cv::Mat eq;
+    cv::createCLAHE(2.0, cv::Size(8, 8))->apply(img, eq);
+
+    /* The frame is tiny (~108x88); upscaling before SIFT gives the detector more
+     * scale-space to work with and produces a much richer, more repeatable
+     * keypoint set (hundreds vs ~100), which makes matching far more robust. */
+    cv::Mat big;
+    cv::resize(eq, big, cv::Size(), 3, 3, cv::INTER_CUBIC);
+
+    const auto roi = cv::Mat::ones(cv::Size{big.size[1], big.size[0]}, CV_8UC1);
     std::vector<cv::KeyPoint> pts;
 
     cv::Mat descs;
-    cv::SIFT::create()->detectAndCompute(img, roi, pts, descs);
+    cv::SIFT::create()->detectAndCompute(big, roi, pts, descs);
 
     auto* info = new SigfmImgInfo{pts, descs};
     return info;

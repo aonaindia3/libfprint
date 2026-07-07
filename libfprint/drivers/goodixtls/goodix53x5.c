@@ -27,6 +27,7 @@
 #define FP_COMPONENT "goodixtls53x5"
 
 #include <glib.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "drivers_api.h"
@@ -1060,6 +1061,21 @@ gx_build_image (FpiDeviceGoodixTls53x5 *self, const guint16 *px)
     range = 1;
   for (int i = 0; i < GOODIX53X5_SENSOR_PIXELS; i++)
     img->data[i] = (guint8) ((diff[i] - lo) * 255 / range);
+
+  /* TEMP debug: dump the processed frame for offline SIFT tuning. */
+  {
+    const char *p = g_getenv ("GX_DUMP");
+    if (p)
+      {
+        FILE *f = fopen (p, "wb");
+        if (f)
+          {
+            fprintf (f, "P5\n%d %d\n255\n", w, h);
+            fwrite (img->data, 1, GOODIX53X5_SENSOR_PIXELS, f);
+            fclose (f);
+          }
+      }
+  }
   return img;
 }
 
@@ -1249,9 +1265,12 @@ fpi_device_goodixtls53x5_class_init (FpiDeviceGoodixTls53x5Class *class)
 
   img_class->img_width = GOODIX53X5_SENSOR_WIDTH;
   img_class->img_height = GOODIX53X5_SENSOR_HEIGHT;
-  img_class->bz3_threshold = 24;
   /* NBIS minutiae matching fails on this small, noisy sensor (score 0). Use the
-   * SIGFM image-feature matcher instead, which is designed for it. */
+   * SIGFM image-feature matcher instead, which is designed for it. The threshold
+   * is the SIGFM geometric-consistency score (not a BZ3 score): genuine presses
+   * score ~20+, non-matches return exactly 0 (min_match floor), so a moderate
+   * value gives a wide safety margin. */
+  img_class->bz3_threshold = 12;
   img_class->algorithm = FPI_DEVICE_ALGO_SIGFM;
 
   img_class->img_open = dev_init;
