@@ -92,6 +92,13 @@ struct _FpiDeviceGoodixTls53x5
   GoodixGtlsKeys keys;
   guint32 server_counter;
   gboolean gtls_up;
+
+  /* When TRUE, gx_recv_frame() waits on the IN endpoint via an async,
+   * cancellable transfer that keeps the GLib main loop pumping (so fprintd's
+   * cancel/timeout and the verify-result D-Bus signal are serviced promptly).
+   * Set only around the long finger-detect waits; everything else uses the
+   * short, fully-synchronous path. */
+  gboolean cancellable_wait;
 };
 
 G_DECLARE_FINAL_TYPE (FpiDeviceGoodixTls53x5, fpi_device_goodixtls53x5, FPI,
@@ -130,6 +137,73 @@ gx_send_frame (FpDevice *dev, const guint8 *frame, gsize frame_len,
   return ok;
 }
 
+/* Glue for gx_bulk_in_cancellable(): the async transfer callback stashes the
+ * result here and quits the nested main loop. */
+typedef struct
+{
+  GMainLoop *loop;
+  GError   **error;
+  guint8    *dst;
+  gsize      dst_cap;
+  gsize      actual_length;
+  gboolean   ok;
+} GxAsyncRead;
+
+static void
+gx_async_read_cb (FpiUsbTransfer *transfer, FpDevice *dev,
+                  gpointer user_data, GError *error)
+{
+  GxAsyncRead *st = user_data;
+
+  if (error)
+    {
+      /* We own `error` here (the framework hands it off); pass it to the
+       * caller's out-param, or free it if there is none. */
+      g_propagate_error (st->error, error);
+      st->ok = FALSE;
+    }
+  else
+    {
+      st->actual_length = MIN (transfer->actual_length, st->dst_cap);
+      memcpy (st->dst, transfer->buffer, st->actual_length);
+      st->ok = TRUE;
+    }
+  g_main_loop_quit (st->loop);
+}
+
+/* Read one IN chunk via an ASYNC, cancellable transfer, driving a nested main
+ * loop until it completes. Unlike fpi_usb_transfer_submit_sync() (which blocks
+ * the thread with an uncancellable libusb sync call, freezing the whole GLib
+ * main loop for up to `timeout`), this keeps the caller's main context pumping,
+ * so a cancel on fpi_device_get_cancellable() aborts the wait immediately with
+ * G_IO_ERROR_CANCELLED and pending D-Bus work still gets serviced. */
+static gboolean
+gx_bulk_in_cancellable (FpDevice *dev, guint8 *dst, gsize cap, gsize *actual,
+                        guint timeout_ms, GError **error)
+{
+  FpiUsbTransfer *transfer = fpi_usb_transfer_new (dev);
+  GxAsyncRead st = { 0 };
+
+  st.loop = g_main_loop_new (g_main_context_get_thread_default (), FALSE);
+  st.error = error;
+  st.dst = dst;
+  st.dst_cap = cap;
+
+  transfer->short_is_error = FALSE;
+  fpi_usb_transfer_fill_bulk (transfer, GOODIX53X5_EP_IN,
+                              GOODIX_WL_USB_CHUNK_SIZE);
+  /* Steals `transfer`; the callback runs (and unrefs it) inside the loop. */
+  fpi_usb_transfer_submit (transfer, timeout_ms,
+                           fpi_device_get_cancellable (dev),
+                           gx_async_read_cb, &st);
+  g_main_loop_run (st.loop);
+  g_main_loop_unref (st.loop);
+
+  if (actual)
+    *actual = st.actual_length;
+  return st.ok;
+}
+
 /* Receive one complete frame into self->rx, via the streaming reassembler.
  * Returns the frame via the frame and frame_len out-params (into self->rx). */
 static gboolean
@@ -144,23 +218,37 @@ gx_recv_frame (FpDevice *dev, guint timeout, const guint8 **frame,
 
   for (;;)
     {
-      FpiUsbTransfer *transfer = fpi_usb_transfer_new (dev);
+      guint8 chunk[GOODIX_WL_USB_CHUNK_SIZE];
+      gsize got = 0;
       GoodixWlReasmStatus st;
 
-      transfer->short_is_error = FALSE;
-      fpi_usb_transfer_fill_bulk (transfer, GOODIX53X5_EP_IN,
-                                  GOODIX_WL_USB_CHUNK_SIZE);
-      if (!fpi_usb_transfer_submit_sync (transfer, timeout, error))
+      if (self->cancellable_wait)
         {
+          if (!gx_bulk_in_cancellable (dev, chunk, sizeof chunk, &got,
+                                       timeout, error))
+            return FALSE;
+        }
+      else
+        {
+          FpiUsbTransfer *transfer = fpi_usb_transfer_new (dev);
+
+          transfer->short_is_error = FALSE;
+          fpi_usb_transfer_fill_bulk (transfer, GOODIX53X5_EP_IN,
+                                      GOODIX_WL_USB_CHUNK_SIZE);
+          if (!fpi_usb_transfer_submit_sync (transfer, timeout, error))
+            {
+              fpi_usb_transfer_unref (transfer);
+              return FALSE;
+            }
+          got = MIN (transfer->actual_length, sizeof chunk);
+          memcpy (chunk, transfer->buffer, got);
           fpi_usb_transfer_unref (transfer);
-          return FALSE;
         }
 
       /* The sensor emits empty packets while a reply is pending; skip them and
        * retry, exactly like the reference's _recv_next_chunk(). */
-      if (transfer->actual_length == 0)
+      if (got == 0)
         {
-          fpi_usb_transfer_unref (transfer);
           if (++empty_reads > 1024)
             {
               g_set_error_literal (error, FP_DEVICE_ERROR,
@@ -172,9 +260,7 @@ gx_recv_frame (FpDevice *dev, guint timeout, const guint8 **frame,
         }
       empty_reads = 0;
 
-      st = goodix_wl_reasm_feed (&reasm, transfer->buffer,
-                                 transfer->actual_length);
-      fpi_usb_transfer_unref (transfer);
+      st = goodix_wl_reasm_feed (&reasm, chunk, got);
 
       if (st == GOODIX_WL_REASM_ERROR)
         {
@@ -1109,8 +1195,15 @@ scan_run_state (FpiSsm *ssm, FpDevice *dev)
       {
         guint8 fdt_data[GOODIX53X5_FDT_BASE_LEN];
         guint16 touch_flag = 0;
-        if (!gx_fdt_wait (dev, GX_FDT_DOWN, fdt_data, &touch_flag,
-                          GX_FDT_EVENT_TIMEOUT, &error))
+        gboolean ok;
+
+        /* Long wait for the user to touch: use the cancellable, non-freezing
+         * read path so a fprintd cancel/timeout aborts cleanly. */
+        self->cancellable_wait = TRUE;
+        ok = gx_fdt_wait (dev, GX_FDT_DOWN, fdt_data, &touch_flag,
+                          GX_FDT_EVENT_TIMEOUT, &error);
+        self->cancellable_wait = FALSE;
+        if (!ok)
           goto fail;
         gx_generate_fdt_up_base (fdt_data, touch_flag, &self->calib,
                                  self->fdt_base_up);
@@ -1144,8 +1237,20 @@ fail:
 static void
 scan_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
 {
-  if (error)
-    fpi_image_device_session_error (FP_IMAGE_DEVICE (dev), error);
+  if (!error)
+    return;
+
+  /* A cancelled finger-wait means fprintd is tearing the action down (cancel
+   * or timeout). libfprint deactivates us explicitly in that path, so escalating
+   * to a session error here is redundant and, once the action has already been
+   * completed, trips the `current_action != NONE` assertion. Swallow it. */
+  if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    {
+      g_error_free (error);
+      return;
+    }
+
+  fpi_image_device_session_error (FP_IMAGE_DEVICE (dev), error);
 }
 
 /* Finger-off: arm UP detection, block until the finger lifts, report off. */
@@ -1173,8 +1278,16 @@ finger_off_run_state (FpiSsm *ssm, FpDevice *dev)
       {
         guint8 fdt_data[GOODIX53X5_FDT_BASE_LEN];
         guint16 touch_flag = 0;
-        if (!gx_fdt_wait (dev, GX_FDT_UP, fdt_data, &touch_flag,
-                          GX_FDT_EVENT_TIMEOUT, &error))
+        gboolean ok;
+
+        /* Long wait for the user to lift: same cancellable, non-freezing path.
+         * Keeping the main loop live here also lets the just-computed verify
+         * result reach fprintd promptly instead of stalling behind the wait. */
+        self->cancellable_wait = TRUE;
+        ok = gx_fdt_wait (dev, GX_FDT_UP, fdt_data, &touch_flag,
+                          GX_FDT_EVENT_TIMEOUT, &error);
+        self->cancellable_wait = FALSE;
+        if (!ok)
           goto fail;
         /* wait_for_finger_up() refreshes the down base from this event. */
         goodix_generate_fdt_base (fdt_data, GOODIX53X5_FDT_BASE_LEN,
