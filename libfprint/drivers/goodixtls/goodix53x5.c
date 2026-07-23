@@ -1189,7 +1189,17 @@ scan_run_state (FpiSsm *ssm, FpDevice *dev)
         goto fail;
       if (!gx_fdt_arm (dev, GX_FDT_DOWN, self->fdt_base_down, &error))
         goto fail;
-      break;
+      /* Yield to the main loop before the long finger-down wait. Every USB
+       * transfer in this driver is synchronous, so fpi_ssm_next_state() would
+       * run the wait on this same call stack -- meaning fp_device_verify() does
+       * not return until the finger is pressed. fprintd would then send its
+       * "Verify started" (VerifyStart) reply late, and pam_fprintd, still
+       * blocked in that call, drops the match result as an "Unexpected
+       * VerifyResult" and times out (Launchpad #1956885). Deferring the next
+       * state to a timeout unwinds the stack so fp_device_verify() returns and
+       * the client is armed BEFORE the finger is pressed. */
+      fpi_ssm_next_state_delayed (ssm, 1);
+      return;
 
     case SCAN_WAIT_DOWN:
       {
