@@ -2,3 +2,9 @@
 *.swp
 _build
 .vscode/
+/libfprint/drivers/goodixtls/test_calib
+/libfprint/drivers/goodixtls/test_capture
+/libfprint/drivers/goodixtls/test_gtls
+/libfprint/drivers/goodixtls/test_gtls_data
+/libfprint/drivers/goodixtls/test_transport
+/libfprint/drivers/goodixtls/test_wrapless

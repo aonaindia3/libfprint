@@ -124,14 +124,17 @@ SigfmImgInfo* sigfm_extract(const SigfmPix* pix, int width, int height)
      * frames on which plain SIFT finds almost no keypoints (~4, below the 25
      * threshold). CLAHE (contrast-limited adaptive histogram equalisation)
      * restores local ridge contrast and yields a rich, repeatable keypoint set. */
-    cv::Mat eq;
-    cv::createCLAHE(2.0, cv::Size(8, 8))->apply(img, eq);
+    double clip = 2.0;
+    double scale = 3.0;
+    if (const char *e = std::getenv("GX_SIGFM_SCALE")) scale = std::atof(e);
+    if (const char *e = std::getenv("GX_SIGFM_CLIP")) clip = std::atof(e);
 
-    /* The frame is tiny (~108x88); upscaling before SIFT gives the detector more
-     * scale-space to work with and produces a much richer, more repeatable
-     * keypoint set (hundreds vs ~100), which makes matching far more robust. */
-    cv::Mat big;
-    cv::resize(eq, big, cv::Size(), 3, 3, cv::INTER_CUBIC);
+    cv::Mat eq;
+    cv::createCLAHE(clip, cv::Size(8, 8))->apply(img, eq);
+
+    cv::Mat big = eq;
+    if (scale != 1.0)
+        cv::resize(eq, big, cv::Size(), scale, scale, cv::INTER_CUBIC);
 
     const auto roi = cv::Mat::ones(cv::Size{big.size[1], big.size[0]}, CV_8UC1);
     std::vector<cv::KeyPoint> pts;

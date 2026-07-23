@@ -1062,18 +1062,21 @@ gx_build_image (FpiDeviceGoodixTls53x5 *self, const guint16 *px)
   for (int i = 0; i < GOODIX53X5_SENSOR_PIXELS; i++)
     img->data[i] = (guint8) ((diff[i] - lo) * 255 / range);
 
-  /* TEMP debug: dump the processed frame for offline SIFT tuning. */
+  /* TEMP debug: dump each processed frame (numbered) for offline SIFT tuning. */
   {
-    const char *p = g_getenv ("GX_DUMP");
-    if (p)
+    const char *dir = g_getenv ("GX_DUMP");
+    if (dir)
       {
-        FILE *f = fopen (p, "wb");
+        static int counter = 0;
+        char *path = g_strdup_printf ("%s/frame_%03d.pgm", dir, counter++);
+        FILE *f = fopen (path, "wb");
         if (f)
           {
             fprintf (f, "P5\n%d %d\n255\n", w, h);
             fwrite (img->data, 1, GOODIX53X5_SENSOR_PIXELS, f);
             fclose (f);
           }
+        g_free (path);
       }
   }
   return img;
