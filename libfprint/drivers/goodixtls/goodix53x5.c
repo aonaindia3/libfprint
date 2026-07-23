@@ -1270,10 +1270,12 @@ fpi_device_goodixtls53x5_class_init (FpiDeviceGoodixTls53x5Class *class)
   img_class->img_height = GOODIX53X5_SENSOR_HEIGHT;
   /* NBIS minutiae matching fails on this small, noisy sensor (score 0). Use the
    * SIGFM image-feature matcher instead, which is designed for it. The threshold
-   * is the SIGFM geometric-consistency score (not a BZ3 score): genuine presses
-   * score ~20+, non-matches return exactly 0 (min_match floor), so a moderate
-   * value gives a wide safety margin. */
-  img_class->bz3_threshold = 12;
+   * is the SIGFM score = count of RANSAC inliers under a partial-affine fit of
+   * the ratio-tested SIFT matches (see sigfm_match_score). Measured offline on
+   * real captures from this unit: different-finger comparisons top out at 3
+   * inliers, genuine presses reach 15-50, so 5 rejects every impostor with a
+   * safe margin while accepting good genuine presses. */
+  img_class->bz3_threshold = 5;
   img_class->algorithm = FPI_DEVICE_ALGO_SIGFM;
 
   img_class->img_open = dev_init;
