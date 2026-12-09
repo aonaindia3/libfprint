@@ -31,3 +31,12 @@ executable('reentrant-cancel',
         glib_dep,
     ],
 )
+
+# No-finger check that the driver can start this sensor (used by install.sh).
+executable('goodix-selftest',
+    'goodix-selftest.c',
+    dependencies: [
+        libfprint_dep,
+        glib_dep,
+    ],
+)

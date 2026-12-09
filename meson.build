@@ -217,7 +217,7 @@ foreach i : driver_helpers
 
         libfprint_conf.set10('HAVE_PIXMAN', true)
         optional_deps += imaging_dep
-    elif i == 'goodixtls'
+    elif i == 'goodixtls' or i == 'goodixtls53x5_helpers'
         openssl_dep = dependency('openssl', required: false)
         if not openssl_dep.found()
             error('openssl is required for @0@ and possibly others'.format(driver))
