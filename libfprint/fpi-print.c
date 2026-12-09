@@ -298,14 +298,17 @@ fpi_print_sigfm_match (FpPrint * template, FpPrint * print,
   for (int i = 0; i != template->prints->len; ++i)
     {
       SigfmImgInfo * pinfo = g_ptr_array_index (template->prints, i);
-      int score = sigfm_match_score (pinfo, against);
+      int raw = 0;
+      double scale = 0.0;
+      int score = sigfm_match_detail (pinfo, against, &raw, &scale);
       if (score < 0)
         {
           *error = fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
                                              "error in sigfm_match_score");
           return FPI_MATCH_ERROR;
         }
-      fp_dbg ("sigfm score %d/%d", score, bz3_threshold);
+      fp_dbg ("sigfm score %d/%d (inliers %d, scale %.3f)", score,
+              bz3_threshold, raw, scale);
       if (score >= bz3_threshold)
         return FPI_MATCH_SUCCESS;
     }

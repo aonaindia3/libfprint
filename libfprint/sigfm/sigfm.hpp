@@ -59,6 +59,17 @@ void sigfm_free_info(SigfmImgInfo* info);
 int sigfm_match_score(SigfmImgInfo* frame, SigfmImgInfo* enrolled);
 
 /**
+ * @brief sigfm_match_score, also reporting the geometry behind the score
+ *
+ * @param raw_inliers Set to the RANSAC inlier count before the scale check
+ *                    (0 if no transform was fitted); may be NULL
+ * @param scale_out Set to the fitted transform's scale; may be NULL
+ * @return int Same as sigfm_match_score
+ */
+int sigfm_match_detail(SigfmImgInfo* frame, SigfmImgInfo* enrolled,
+                       int* raw_inliers, double* scale_out);
+
+/**
  * @brief Serialize an image info for storage
  *
  * @param info SigfmImgInfo to store
