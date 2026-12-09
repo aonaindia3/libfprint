@@ -48,7 +48,11 @@
 #define GOODIX53X5_EP_IN (0x81 | FPI_USB_ENDPOINT_IN)
 
 #define GX_TIMEOUT 2000       /* ms, normal command turnaround     */
-#define GX_FINGER_TIMEOUT 0   /* ms, 0 == wait indefinitely (FDT)  */
+/* ms to wait for a finger-down/up FDT event: 0 == indefinitely. The waits use
+ * the cancellable read path, so the caller (fprintd, pam_fprintd, GDM) ends
+ * them by cancelling; a fixed timeout here instead failed the whole action
+ * and threw away a nearly finished enrollment when the user paused 30 s. */
+#define GX_FINGER_TIMEOUT 0
 
 #define GX_RX_BUFSIZE (GOODIX_WL_MAX_FRAME + GOODIX_WL_USB_CHUNK_SIZE)
 
@@ -60,9 +64,6 @@
 #define GX_FDT_MANUAL 3
 
 #define HV_VALUE 6
-
-/* Wait this long (ms) for a finger-down/up FDT event. */
-#define GX_FDT_EVENT_TIMEOUT 30000
 
 /* The all-zero PSK (32 bytes) and its white-box, from driver_53x5.py. */
 static const guint8 GX_PSK[32] = { 0 };
@@ -99,6 +100,10 @@ struct _FpiDeviceGoodixTls53x5
    * Set only around the long finger-detect waits; everything else uses the
    * short, fully-synchronous path. */
   gboolean cancellable_wait;
+
+  /* Set once this activation has USB-reset an unresponsive sensor, so a sensor
+   * that stays dead fails the activation instead of resetting forever. */
+  gboolean usb_reset_tried;
 };
 
 G_DECLARE_FINAL_TYPE (FpiDeviceGoodixTls53x5, fpi_device_goodixtls53x5, FPI,
@@ -290,14 +295,29 @@ gx_recv_message (FpDevice *dev, guint timeout, guint8 exp_cat, guint8 exp_cmd,
   const guint8 *pl;
   guint16 pl_len;
 
-  if (!gx_recv_frame (dev, timeout, &frame, &frame_len, error))
-    return FALSE;
-
-  if (!goodix_wl_decode_frame (frame, frame_len, &cat, &cmd, &pl, &pl_len))
+  for (int stale = 0;; stale++)
     {
-      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
-                           "bad wrapless frame");
-      return FALSE;
+      if (!gx_recv_frame (dev, timeout, &frame, &frame_len, error))
+        return FALSE;
+
+      if (!goodix_wl_decode_frame (frame, frame_len, &cat, &cmd, &pl, &pl_len))
+        {
+          g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                               "bad wrapless frame");
+          return FALSE;
+        }
+      /* The sensor can emit a finger-down/up event after the wait for it
+       * ended (e.g. the user touches between sessions). Such an event is never
+       * a command's reply: drop it instead of failing on it, which used to
+       * desynchronise the session and leave the sensor unresponsive. */
+      if (cat == 0x3 && (cmd == GX_FDT_DOWN || cmd == GX_FDT_UP) &&
+          !(exp_cat == 0x3 && exp_cmd == cmd) && stale < 4)
+        {
+          fp_dbg ("discarding stale finger event 3/%d (waiting for %d/%d)",
+                  cmd, exp_cat, exp_cmd);
+          continue;
+        }
+      break;
     }
   if (cat != exp_cat || cmd != exp_cmd)
     {
@@ -354,10 +374,13 @@ gx_send_message (FpDevice *dev, guint8 category, guint8 command,
 
 /* Drain any stale chunks left in the sensor's IN buffer (e.g. from a previous
  * session). Mirrors the reference's _empty_buffer(): read with a short timeout
- * until it times out or returns empty. Never fails. */
+ * until a read times out. Never fails. */
 static void
 gx_drain (FpDevice *dev)
 {
+  gsize total = 0;
+  int reads = 0;
+
   for (int i = 0; i < 64; i++)
     {
       FpiUsbTransfer *transfer = fpi_usb_transfer_new (dev);
@@ -368,18 +391,24 @@ gx_drain (FpDevice *dev)
       transfer->short_is_error = FALSE;
       fpi_usb_transfer_fill_bulk (transfer, GOODIX53X5_EP_IN,
                                   GOODIX_WL_USB_CHUNK_SIZE);
-      ok = fpi_usb_transfer_submit_sync (transfer, 50, &err);
+      ok = fpi_usb_transfer_submit_sync (transfer, 100, &err);
       got = transfer->actual_length;
       fpi_usb_transfer_unref (transfer);
 
       if (!ok)
         {
           g_clear_error (&err); /* timeout => buffer drained */
-          return;
+          break;
         }
-      if (got == 0)
-        return;
+      /* Keep going on an empty read: a zero-length packet only terminates the
+       * previous message, and stopping there left a stale finger event queued
+       * behind it, which the next command then read as its reply. */
+      reads++;
+      total += got;
     }
+  if (total)
+    fp_dbg ("drain: discarded %" G_GSIZE_FORMAT " stale bytes in %d reads",
+            total, reads);
 }
 
 /* ------------------------------------------------------- wire operations */
@@ -996,9 +1025,26 @@ activate_run_state (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case ACT_PING:
-      if (!gx_ping (dev, &error))
-        goto fail;
-      break;
+      if (g_getenv ("GX_TEST_USB_RESET") && !self->usb_reset_tried)
+        g_set_error_literal (&error, G_USB_DEVICE_ERROR,
+                             G_USB_DEVICE_ERROR_TIMED_OUT, "simulated hang");
+      else if (gx_ping (dev, &error))
+        break;
+      /* A sensor whose firmware stopped answering does not recover on its
+       * own, but a USB port reset brings it back. Try that once. */
+      if (!self->usb_reset_tried &&
+          g_error_matches (error, G_USB_DEVICE_ERROR,
+                           G_USB_DEVICE_ERROR_TIMED_OUT))
+        {
+          self->usb_reset_tried = TRUE;
+          fp_warn ("sensor not answering (%s); resetting it", error->message);
+          g_clear_error (&error);
+          if (!g_usb_device_reset (fpi_device_get_usb_device (dev), &error))
+            goto fail;
+          fpi_ssm_jump_to_state (ssm, ACT_DRAIN);
+          return;
+        }
+      goto fail;
 
     case ACT_FW_VERSION:
       {
@@ -1079,6 +1125,7 @@ dev_activate (FpImageDevice *img_dev)
 {
   FpDevice *dev = FP_DEVICE (img_dev);
 
+  FPI_DEVICE_GOODIXTLS53X5 (dev)->usb_reset_tried = FALSE;
   fpi_ssm_start (fpi_ssm_new (dev, activate_run_state, ACT_NUM_STATES),
                  activate_complete);
 }
@@ -1358,7 +1405,7 @@ scan_run_state (FpiSsm *ssm, FpDevice *dev)
          * read path so a fprintd cancel/timeout aborts cleanly. */
         self->cancellable_wait = TRUE;
         ok = gx_fdt_wait (dev, GX_FDT_DOWN, fdt_data, &touch_flag,
-                          GX_FDT_EVENT_TIMEOUT, &error);
+                          GX_FINGER_TIMEOUT, &error);
         self->cancellable_wait = FALSE;
         if (!ok)
           goto fail;
@@ -1528,7 +1575,7 @@ finger_off_run_state (FpiSsm *ssm, FpDevice *dev)
          * result reach fprintd promptly instead of stalling behind the wait. */
         self->cancellable_wait = TRUE;
         ok = gx_fdt_wait (dev, GX_FDT_UP, fdt_data, &touch_flag,
-                          GX_FDT_EVENT_TIMEOUT, &error);
+                          GX_FINGER_TIMEOUT, &error);
         self->cancellable_wait = FALSE;
         if (!ok)
           goto fail;
