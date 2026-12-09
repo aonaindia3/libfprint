@@ -93,6 +93,36 @@ main (void)
       printf ("  PASS decode bad-checksum (correctly rejected)\n");
     }
 
+  /* Stray finger events: an FDT down/up event that is not the reply being
+   * waited for must be recognised (and dropped by the driver); everything
+   * else, including the awaited event and manual-read replies, must not. */
+  {
+    static const struct { uint8_t cat, cmd, ecat, ecmd; bool stray; const char *name; } cases[] = {
+      { 0x3, 2, 0xB, 0, true,  "finger-up while awaiting ACK" },
+      { 0x3, 1, 0xB, 0, true,  "finger-down while awaiting ACK" },
+      { 0x3, 2, 0x3, 1, true,  "finger-up while awaiting finger-down" },
+      { 0x3, 1, 0x3, 2, true,  "finger-down while awaiting finger-up" },
+      { 0x3, 2, 0x3, 3, true,  "finger-up while awaiting manual FDT read" },
+      { 0x3, 1, 0x3, 1, false, "awaited finger-down" },
+      { 0x3, 2, 0x3, 2, false, "awaited finger-up" },
+      { 0x3, 3, 0xB, 0, false, "manual FDT reply is never unsolicited" },
+      { 0xB, 0, 0x3, 1, false, "ACK is not a finger event" },
+      { 0x2, 0, 0x3, 1, false, "image reply is not a finger event" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+      {
+        bool got = goodix_wl_is_stray_fdt_event (cases[i].cat, cases[i].cmd,
+                                                 cases[i].ecat, cases[i].ecmd);
+        if (got == cases[i].stray)
+          printf ("  PASS stray-event: %s\n", cases[i].name);
+        else
+          {
+            printf ("  FAIL stray-event: %s (got %d)\n", cases[i].name, got);
+            failures++;
+          }
+      }
+  }
+
   printf ("\n%s (%d failure%s)\n", failures ? "TESTS FAILED" : "ALL TESTS PASSED",
           failures, failures == 1 ? "" : "s");
   return failures ? 1 : 0;

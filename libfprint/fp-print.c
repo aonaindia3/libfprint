@@ -681,7 +681,6 @@ fp_print_serialize (FpPrint *print,
   g_variant_builder_open (&builder, G_VARIANT_TYPE_VARDICT);
   g_variant_builder_close (&builder);
 
-  GPtrArray * to_free = g_ptr_array_new ();
 
   /* Insert NBIS print data for type NBIS, otherwise the GVariant directly */
   if (print->type == FPI_PRINT_NBIS)
@@ -728,10 +727,11 @@ fp_print_serialize (FpPrint *print,
           SigfmImgInfo * info = g_ptr_array_index (print->prints, i);
           int slen;
           unsigned char * serialized = sigfm_serialize_binary (info, &slen);
+          /* g_variant_new_fixed_array copies; the buffer is malloc'ed. */
           g_variant_builder_add_value (
             &nested, g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
                                                 serialized, slen, 1));
-          g_ptr_array_add (to_free, serialized);
+          free (serialized);
           g_variant_builder_close (&nested);
         }
       g_variant_builder_close (&nested);
@@ -765,7 +765,6 @@ fp_print_serialize (FpPrint *print,
 
   g_variant_get_data (result);
   g_variant_store (result, (*data) + 3);
-  g_clear_object (&to_free);
 
   return TRUE;
 }

@@ -74,7 +74,10 @@ fpi_image_device_deactivate (FpImageDevice *self, gboolean cancelling)
       fp_dbg ("Already deactivated, ignoring request.");
       return;
     }
-  if (!cancelling && priv->state != FPI_IMAGE_DEVICE_STATE_IDLE)
+  /* Enrollment ends from AWAIT_FINGER_OFF when the last stage's image is
+   * processed before the finger lifts (the usual case); that is fine. */
+  if (!cancelling && priv->state != FPI_IMAGE_DEVICE_STATE_IDLE &&
+      priv->state != FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF)
     g_warning ("Deactivating image device while it is not idle, this should not happen.");
 
   fp_dbg ("Deactivating image device");
@@ -320,7 +323,7 @@ fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, g
   else if (action == FPI_DEVICE_ACTION_VERIFY)
     {
       FpPrint *template;
-      FpiMatchResult result;
+      FpiMatchResult result = FPI_MATCH_ERROR; /* fail safe: never a stray match */
 
       fpi_device_get_verify_data (device, &template);
       if (print)

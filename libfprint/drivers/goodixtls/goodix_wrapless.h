@@ -35,3 +35,16 @@ size_t goodix_wl_encode_frame (uint8_t category, uint8_t command,
 bool goodix_wl_decode_frame (const uint8_t *frame, size_t frame_len,
                              uint8_t *category, uint8_t *command,
                              const uint8_t **payload, uint16_t *payload_len);
+
+/* Finger-detection (FDT) messages: category 0x3, command 1 = finger-down
+ * event, 2 = finger-up event, 3 = manual read reply. */
+#define GOODIX_WL_FDT_CATEGORY 0x3
+#define GOODIX_WL_FDT_DOWN 1
+#define GOODIX_WL_FDT_UP 2
+
+/* True if a received message is a finger-down/up event that cannot be the
+ * reply being waited for (exp_category/exp_command). The sensor can emit such
+ * an event after the wait for it ended (e.g. a touch between sessions); it is
+ * never a command's reply and should be dropped, not treated as an error. */
+bool goodix_wl_is_stray_fdt_event (uint8_t category, uint8_t command,
+                                   uint8_t exp_category, uint8_t exp_command);

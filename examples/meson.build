@@ -21,3 +21,13 @@ executable('cpp-test',
     'cpp-test.cpp',
     dependencies: libfprint_dep,
 )
+
+# Ends a capture the way fprintd does when its client vanishes (used by the
+# goodixtls hardware tests to catch re-entrancy deadlocks).
+executable('reentrant-cancel',
+    'reentrant-cancel.c',
+    dependencies: [
+        libfprint_dep,
+        glib_dep,
+    ],
+)

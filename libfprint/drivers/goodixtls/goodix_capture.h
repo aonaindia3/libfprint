@@ -40,3 +40,42 @@ uint64_t goodix_base_img_diff_sum (const uint16_t *img1, const uint16_t *img2);
  * image is considered valid / stable). */
 bool goodix_validate_base_img (const uint16_t *img1, const uint16_t *img2,
                                double threshold);
+
+/* Ridge-signal residual of a raw frame, shared by the settle-loop score and
+ * the final image: subtract the no-finger baseline (cancels the sensor's fixed
+ * 2D pattern; skipped if base is NULL), then remove each row's mean (kills the
+ * per-row DC banding). Writes w*h ints to diff. */
+void goodix_frame_residual (const uint16_t *px, const uint16_t *base, int w,
+                            int h, int *diff);
+
+typedef struct
+{
+  double sharp;       /* normalised ridge-gradient energy = match quality    */
+  int    center_mean; /* mean |residual| over the centre (contact strength)  */
+  int    center_max;  /* max  |residual| over the centre                     */
+  int    range;       /* full-frame residual range (stretch denominator)     */
+} GoodixFrameScore;
+
+/* Score a residual for match quality: mean absolute gradient over the central
+ * region (ignoring `margin` of each edge), scaled by 255 / full-frame range,
+ * i.e. the ridge contrast after the image is stretched to 8 bits. Saturated
+ * frames (a few huge residuals) are penalised through the range. Returns
+ * sharp; fills out (may be NULL). */
+double goodix_frame_score (const int *diff, int w, int h, double margin,
+                           GoodixFrameScore *out);
+
+/* Contrast-stretch a residual to the full 8-bit range (the image handed to
+ * the matcher). A flat residual maps to 0. */
+void goodix_stretch_8bit (const int *diff, int n, uint8_t *out);
+
+/* Test support: a synthetic finger touch, for exercising the capture, enroll
+ * and verify paths with no finger on the sensor. Writes base + a ridge
+ * pattern to out (w*h raw pixels). The pattern belongs to `finger` (same
+ * finger, same ridges and pores), lands shifted by (dx, dy) pixels, and gets
+ * fresh sensor-like noise from `noise_seed`. Contains no biometric data. */
+void goodix_synth_frame (const uint16_t *base, int w, int h, uint32_t finger,
+                         int dx, int dy, uint32_t noise_seed, uint16_t *out);
+
+/* Largest per-zone difference between two FDT readings, in the units
+ * goodix_is_fdt_base_valid() compares against max_delta (for diagnostics). */
+int goodix_fdt_max_delta (const uint8_t *fdt1, const uint8_t *fdt2, size_t len);

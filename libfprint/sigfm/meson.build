@@ -13,3 +13,10 @@ libsigfm = static_library('sigfm',
 if doctest.found()
     sigfm_tests = executable('sigfm-tests', ['./tests.cpp'], dependencies: [doctest, opencv], link_with: [libsigfm])
 endif
+
+# Matcher behaviour on synthetic fingerprints (no biometric data, OpenCV only).
+sigfm_synth_test = executable('sigfm-synth-test', ['test-synth.cpp'],
+        dependencies: [opencv],
+        link_with: [libsigfm],
+)
+test('sigfm-synth', sigfm_synth_test, timeout: 120)

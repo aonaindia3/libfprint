@@ -25,7 +25,7 @@ test_gtls_data: test_gtls_data.c goodix_gtls_data.c goodix_gtls_data.h goodix_gt
 	$(CC) $(CFLAGS) test_gtls_data.c goodix_gtls_data.c goodix_gtls.c -o $@
 
 test_capture: test_capture.c goodix_capture.c goodix_capture.h
-	$(CC) $(CFLAGS) test_capture.c goodix_capture.c -o $@
+	$(CC) $(CFLAGS) test_capture.c goodix_capture.c -lm -o $@
 
 check: $(TESTS)
 	@echo "=== wrapless framing ===" && ./test_wrapless

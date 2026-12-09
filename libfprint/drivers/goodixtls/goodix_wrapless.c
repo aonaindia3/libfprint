@@ -76,3 +76,14 @@ goodix_wl_decode_frame (const uint8_t *frame, size_t frame_len,
 
   return true;
 }
+
+bool
+goodix_wl_is_stray_fdt_event (uint8_t category, uint8_t command,
+                              uint8_t exp_category, uint8_t exp_command)
+{
+  if (category != GOODIX_WL_FDT_CATEGORY)
+    return false;
+  if (command != GOODIX_WL_FDT_DOWN && command != GOODIX_WL_FDT_UP)
+    return false; /* e.g. a manual-read reply: never unsolicited */
+  return !(exp_category == category && exp_command == command);
+}
