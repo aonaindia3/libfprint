@@ -1105,14 +1105,79 @@ gx_generate_fdt_up_base (const guint8 fdt_data[GOODIX53X5_FDT_BASE_LEN],
     }
 }
 
-static FpImage *
-gx_build_image (FpiDeviceGoodixTls53x5 *self, const guint16 *px)
+/* --- Frame quality scoring (settling-capture selection) --------------------
+ *
+ * What actually predicts a MATCHABLE frame -- verified offline against the SIGFM
+ * matcher's own keypoint count -- is RIDGE SHARPNESS, not contact area. Contact
+ * area saturates: the FDT only fires once the finger is substantially down, so
+ * almost every frame reads as "covered". A first-touch graze or off-centre press
+ * makes a big SATURATED slab with few real ridges; a well-seated finger makes
+ * fine ridge/valley structure.
+ *
+ * We measure sharpness as the mean gradient magnitude of the residual over the
+ * central region, normalised by the frame's dynamic range (the very range
+ * gx_build_image stretches to 0..255). That normalisation is what penalises
+ * saturation: an edge slab has a huge range so its post-stretch gradient
+ * collapses, while a clean fingerprint keeps a high value; empty frames have
+ * ~zero gradient. So ONE number separates all three. Offline (post-stretch):
+ * good frames ~5.4-6.3, grazes ~3.4-3.8, empty ~0; keypoints 116-170 vs 36-58.
+ * Cheap: one pass over the residual, no image build, no sqrt. */
+#define GX_SCORE_MARGIN 0.20   /* ignore this fraction of each edge; score the
+                                * central ~60% x 60% where a real press lands  */
+#define GX_SHARP_GATE   4.5    /* sharp >= this: frame is clearly good -> submit
+                                * it now (good frames >5.3, grazes <3.8)        */
+
+typedef struct
 {
-  FpImage *img = fp_image_new (GOODIX53X5_SENSOR_WIDTH, GOODIX53X5_SENSOR_HEIGHT);
+  double sharp;       /* normalised ridge-gradient energy = match quality      */
+  int    center_mean; /* mean |residual| over the centre (contact strength)    */
+  int    center_max;  /* max  |residual| over the centre                       */
+  int    range;       /* residual dynamic range (stretch denom); huge=saturated*/
+} GxFrameScore;
+
+/* Settling loop: instead of grabbing one frame at the instant of first contact
+ * (a graze), keep capturing while the finger settles and submit a well-placed
+ * frame. Modelled on the in-tree elan.c capture loop (CAPTURE_CHECK_ENOUGH_
+ * FRAMES self-looping under a max, with a per-frame quality discard). Bounded by
+ * BOTH a wall-clock budget and a frame cap so a slow/stuck device can't stretch
+ * it. Because every USB read here is synchronous, we re-enter via a *delayed*
+ * jump (unlike elan's async command loop) so the stack unwinds and the main loop
+ * runs between frames. */
+#define GX_SETTLE_BUDGET_US   1800000  /* ~1.8 s max settling window (us)       */
+#define GX_SETTLE_PACING_MS   100      /* yield+sample spacing between frames    */
+#define GX_SETTLE_MAX_FRAMES  30       /* hard cap on captures (elan-style)     */
+
+typedef struct
+{
+  guint16 *best_px;     /* copy of the best-scoring raw frame so far           */
+  gboolean have_best;
+  double   best_score;
+  gint64   start_us;    /* monotonic time the settling window opened (0=unset) */
+  int      frames;      /* frames captured this scan                           */
+} GxSettle;
+
+static void
+gx_settle_free (gpointer data)
+{
+  GxSettle *st = data;
+
+  g_free (st->best_px);
+  g_free (st);
+}
+
+/* Preprocess a raw sensor frame into the ridge-signal residual that both the
+ * final image build and the coverage score consume: background subtraction
+ * (cancels the sensor's fixed 2D pattern noise) followed by per-row mean removal
+ * (kills the row-DC banding). The score and the image MUST see identical
+ * preprocessing -- the coverage noise floor is calibrated against this exact
+ * residual -- so it lives in one place. Fills diff[] (GOODIX53X5_SENSOR_PIXELS
+ * ints). */
+static void
+gx_compute_diff (FpiDeviceGoodixTls53x5 *self, const guint16 *px,
+                 int diff[GOODIX53X5_SENSOR_PIXELS])
+{
   const int w = GOODIX53X5_SENSOR_WIDTH;
   const int h = GOODIX53X5_SENSOR_HEIGHT;
-  int diff[GOODIX53X5_SENSOR_PIXELS];
-  int lo, hi, range;
 
   /* 1. Background subtraction: finger - baseline cancels the sensor's fixed
    *    2D pattern noise (falls back to the raw frame if no baseline yet). */
@@ -1132,6 +1197,88 @@ gx_build_image (FpiDeviceGoodixTls53x5 *self, const guint16 *px)
       for (int x = 0; x < w; x++)
         diff[y * w + x] -= mean;
     }
+}
+
+/* Score one frame's match quality. Returns sharpness (higher = better; gate at
+ * GX_SHARP_GATE) and, if out != NULL, the sub-metrics used for logging/tuning.
+ * Runs gx_compute_diff itself so the settling loop can score a candidate without
+ * building the full FpImage (it scores many, builds one). */
+static double
+gx_score_frame (FpiDeviceGoodixTls53x5 *self, const guint16 *px,
+                GxFrameScore *out)
+{
+  const int w = GOODIX53X5_SENSOR_WIDTH;
+  const int h = GOODIX53X5_SENSOR_HEIGHT;
+  const int x0 = (int) (w * GX_SCORE_MARGIN), x1 = w - x0;
+  const int y0 = (int) (h * GX_SCORE_MARGIN), y1 = h - y0;
+  int diff[GOODIX53X5_SENSOR_PIXELS];
+  int lo, hi, range;
+  long cn = 0, csum = 0, gsum = 0, gn = 0;
+  int cmax = 0;
+  double sharp;
+
+  gx_compute_diff (self, px, diff);
+
+  /* full-frame dynamic range: the denominator gx_build_image stretches to 255 */
+  lo = hi = diff[0];
+  for (int i = 0; i < GOODIX53X5_SENSOR_PIXELS; i++)
+    {
+      if (diff[i] < lo)
+        lo = diff[i];
+      if (diff[i] > hi)
+        hi = diff[i];
+    }
+  range = hi - lo;
+  if (range < 1)
+    range = 1;
+
+  /* central region: contact strength (cmean/cmax) + gradient (ridge) energy */
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < x1; x++)
+      {
+        int d = diff[y * w + x];
+        int a = d < 0 ? -d : d;
+
+        csum += a;
+        if (a > cmax)
+          cmax = a;
+        cn++;
+        if (x + 1 < x1)
+          {
+            int g = diff[y * w + x + 1] - d;
+            gsum += g < 0 ? -g : g;
+            gn++;
+          }
+        if (y + 1 < y1)
+          {
+            int g = diff[(y + 1) * w + x] - d;
+            gsum += g < 0 ? -g : g;
+            gn++;
+          }
+      }
+
+  /* post-stretch gradient = raw gradient * 255 / range (saturation-penalised) */
+  sharp = gn ? ((double) gsum / (double) gn) * 255.0 / (double) range : 0.0;
+  if (out)
+    {
+      out->sharp = sharp;
+      out->center_mean = cn ? (int) (csum / cn) : 0;
+      out->center_max = cmax;
+      out->range = range;
+    }
+  return sharp;
+}
+
+static FpImage *
+gx_build_image (FpiDeviceGoodixTls53x5 *self, const guint16 *px)
+{
+  FpImage *img = fp_image_new (GOODIX53X5_SENSOR_WIDTH, GOODIX53X5_SENSOR_HEIGHT);
+  const int w = GOODIX53X5_SENSOR_WIDTH;
+  const int h = GOODIX53X5_SENSOR_HEIGHT;
+  int diff[GOODIX53X5_SENSOR_PIXELS];
+  int lo, hi, range;
+
+  gx_compute_diff (self, px, diff);
 
   /* 3. Contrast-stretch the residual ridge signal to full 8-bit range. */
   lo = hi = diff[0];
@@ -1169,9 +1316,9 @@ gx_build_image (FpiDeviceGoodixTls53x5 *self, const guint16 *px)
 }
 
 enum scan_states {
-  SCAN_POWER_ON,    /* ec_control on + arm finger-down detection */
-  SCAN_WAIT_DOWN,   /* block until finger-down event             */
-  SCAN_CAPTURE,     /* grab + decode + submit the image          */
+  SCAN_POWER_ON,    /* ec_control on + arm finger-down detection    */
+  SCAN_WAIT_DOWN,   /* block until finger-down event                */
+  SCAN_SETTLE,      /* loop: capture + score until well-placed      */
   SCAN_NUM_STATES,
 };
 
@@ -1218,28 +1365,114 @@ scan_run_state (FpiSsm *ssm, FpDevice *dev)
         gx_generate_fdt_up_base (fdt_data, touch_flag, &self->calib,
                                  self->fdt_base_up);
         fpi_image_device_report_finger_status (img_dev, TRUE);
+
+        /* Open the settling window that SCAN_SETTLE loops over. Attached to the
+         * SSM so it is freed automatically on completion, failure, or cancel. */
+        {
+          GxSettle *st = g_new0 (GxSettle, 1);
+          st->best_px = g_malloc (GOODIX53X5_SENSOR_PIXELS * sizeof (guint16));
+          fpi_ssm_set_data (ssm, st, gx_settle_free);
+        }
       }
       break;
 
-    case SCAN_CAPTURE:
+    case SCAN_SETTLE:
       {
-        guint16 *px = g_malloc (GOODIX53X5_SENSOR_PIXELS * sizeof (guint16));
-        FpImage *img;
+        GxSettle *st = fpi_ssm_get_data (ssm);
+        GxFrameScore sc;
+        guint16 *px;
+        gint64 now;
+        long elapsed_ms;
+        double sharp;
+
+        /* First entry: open the window and switch to the cancellable read path
+         * so a fprintd cancel/timeout during settling aborts cleanly. */
+        if (st->start_us == 0)
+          {
+            st->start_us = g_get_monotonic_time ();
+            self->cancellable_wait = TRUE;
+          }
+
+        /* Catch a cancel that landed during the inter-frame pacing gap, where no
+         * transfer is in flight to surface the CANCELLED error itself. */
+        if (g_cancellable_is_cancelled (fpi_device_get_cancellable (dev)))
+          {
+            error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                         "cancelled while settling");
+            goto settle_fail;
+          }
+
+        px = g_malloc (GOODIX53X5_SENSOR_PIXELS * sizeof (guint16));
         if (!gx_get_image (dev, TRUE, TRUE, TRUE, TRUE, px, &error))
           {
             g_free (px);
-            goto fail;
+            goto settle_fail;
           }
-        img = gx_build_image (self, px);
+
+        sharp = gx_score_frame (self, px, &sc);
+        st->frames++;
+        now = g_get_monotonic_time ();
+        elapsed_ms = (long) ((now - st->start_us) / 1000);
+        fp_dbg ("settle frame %d @%ldms: sharp=%.2f cmean=%d cmax=%d range=%d "
+                "best=%.2f",
+                st->frames, elapsed_ms, sharp, sc.center_mean, sc.center_max,
+                sc.range, st->best_score);
+
+        /* Early exit: a clearly-good frame -> submit it now. Low latency, and
+         * it stays near the user's initial placement so a 2 s settle can't let
+         * the finger drift off the enrolled spot before we capture. */
+        if (sharp >= GX_SHARP_GATE)
+          {
+            FpImage *img;
+            self->cancellable_wait = FALSE;
+            fp_dbg ("settle: frame %d cleared gate (sharp=%.2f), submitting",
+                    st->frames, sharp);
+            img = gx_build_image (self, px);
+            g_free (px);
+            fpi_image_device_image_captured (img_dev, img);
+            fpi_ssm_next_state (ssm);
+            return;
+          }
+
+        /* Otherwise remember the sharpest frame in case none clears the gate. */
+        if (!st->have_best || sharp > st->best_score)
+          {
+            st->best_score = sharp;
+            memcpy (st->best_px, px,
+                    GOODIX53X5_SENSOR_PIXELS * sizeof (guint16));
+            st->have_best = TRUE;
+          }
         g_free (px);
-        fpi_image_device_image_captured (img_dev, img);
+
+        /* Budget or frame cap reached and nothing cleared the gate: submit the
+         * sharpest frame we saw (best-effort; on verify a poor frame just yields
+         * a no-match and fprintd retries). */
+        if ((now - st->start_us) >= GX_SETTLE_BUDGET_US
+            || st->frames >= GX_SETTLE_MAX_FRAMES)
+          {
+            FpImage *img;
+            self->cancellable_wait = FALSE;
+            fp_dbg ("settle done: %d frames, no frame cleared gate; "
+                    "submitting best sharp=%.2f", st->frames, st->best_score);
+            img = gx_build_image (self, st->best_px);
+            fpi_image_device_image_captured (img_dev, img);
+            fpi_ssm_next_state (ssm);
+            return;
+          }
+
+        /* Keep settling: unwind to the main loop, then re-enter this state. The
+         * delay both yields (so cancel/timeout are serviced) and paces sampling
+         * so the user has time to shift the finger into place. */
+        fpi_ssm_jump_to_state_delayed (ssm, SCAN_SETTLE, GX_SETTLE_PACING_MS);
+        return;
       }
-      break;
     }
 
   fpi_ssm_next_state (ssm);
   return;
 
+settle_fail:
+  self->cancellable_wait = FALSE;
 fail:
   fpi_ssm_mark_failed (ssm, error);
 }
@@ -1386,7 +1619,13 @@ fpi_device_goodixtls53x5_class_init (FpiDeviceGoodixTls53x5Class *class)
   dev_class->full_name = "Goodix TLS Fingerprint Sensor 53x5 (GF5288)";
   dev_class->type = FP_DEVICE_TYPE_USB;
   dev_class->id_table = id_table;
-  dev_class->nr_enroll_stages = 12;
+  /* The 108x88 sensor sees only ~5x4 mm of the finger, so each template image
+   * covers a small patch. 30 stages (with the user shifting placement between
+   * touches, tip included) cover enough of the finger that a later press lands
+   * on enrolled ridges: 12 left many verify touches with no overlap at all,
+   * and 20 still missed tip-first touches. More stages also means more chances
+   * for a chance match, which the matcher's scale check keeps in bounds. */
+  dev_class->nr_enroll_stages = 30;
   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
 
   img_class->img_width = GOODIX53X5_SENSOR_WIDTH;
